@@ -604,9 +604,13 @@ The hook only helps notes whose state is set from now on; this fixes the history
     (message "补了 %d 条笔记的 org/task" fixed)))
 
 (defun z/ekg-note--prop-op (kw &optional val)
-  "Edit property KW on the current note, optionally setting to VAL."
+  "Edit property KW on the current note, optionally setting to VAL.
+For `:titled/title', titles may contain English or Chinese commas and
+multiple titles are separated strictly by newlines (never by commas)."
   (let* ((note (z/ekg-note--pick-note))
-         (raw (symbol-name kw))
+         (title-p (memq kw '(:titled/title titled/title)))
+         (prop-key (if title-p :titled/title kw))
+         (raw (symbol-name prop-key))
          (name (capitalize (if (string-match "/\\([^/]+\\)\\'" raw)
                                (match-string 1 raw)
                              (substring raw 1)))))
@@ -615,27 +619,36 @@ The hook only helps notes whose state is set from now on; this fixes the history
       (user-error "Point is not on a note"))
     (when note
       (let* ((ps (ekg-note-properties note))
-             (v (plist-get ps kw))
+             (v (plist-get ps prop-key))
              (vs (cond ((null v) nil)
                        ((listp v) v)
                        ((vectorp v) (append v nil))
                        (t (list (format "%s" v)))))
-             (new (if val
-                      (list val)
+             (new (cond
+                   (title-p
+                    (cond
+                     ((null val)
+                      (ekg--read-multiline-titles
+                       (format "Edit %s (one per line, C-j for newline): " name)
+                       vs))
+                     ((listp val) val)
+                     (t (split-string (format "%s" val) "\n"))))
+                   (val (list val))
+                   (t
                     (let ((crm-separator "[,，]"))
                       (seq-uniq
                        (completing-read-multiple
                         (format "Edit %s: " name)
                         vs nil nil
-                        (when vs (concat (mapconcat #'identity vs ", ") ", "))))))))
+                        (when vs (concat (mapconcat #'identity vs ", ") ", ")))))))))
         (setq new (seq-uniq
                    (delq nil
-                         (mapcar (lambda (v)
-                                   (let ((v (string-trim v)))
-                                     (unless (string-empty-p v) v)))
+                         (mapcar (lambda (item)
+                                   (let ((trimmed (string-trim (format "%s" item))))
+                                     (unless (string-empty-p trimmed) trimmed)))
                                  new))))
         (setf (ekg-note-properties note)
-              (plist-put ps kw new))
+              (plist-put ps prop-key new))
         (z/ekg-note--refresh-interface note)
         (message "%s updated (%d)" name (length new))))))
 

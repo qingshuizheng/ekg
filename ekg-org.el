@@ -78,13 +78,40 @@ If NOTE has any `org/state/*' tag, add `org/task' as well."
 (defconst ekg-org-archive-tag "org/archive"
   "Tag used to identify EKG notes that should be treated as archived Org tasks.")
 
+(defconst ekg-org-auto-done-tag "org/auto-done"
+  "Hidden tag marking a repeating Org task to auto-advance when due.")
+
+(add-to-list 'ekg-hidden-tags ekg-org-auto-done-tag)
+
+(defcustom ekg-org-auto-done-enabled t
+  "When non-nil, automatically advance due repeating tasks tagged `org/auto-done'."
+  :type 'boolean
+  :group 'ekg)
+
+(defcustom ekg-org-auto-done-interval 3600
+  "Seconds between background checks for due `org/auto-done' tasks."
+  :type 'integer
+  :group 'ekg)
+
+(defvar ekg-org--auto-done-timer nil
+  "Periodic timer running `ekg-org-auto-advance-tasks'.")
+
 (defconst ekg-org-dependency-types '(sequential parallel)
   "Supported dependency modes for the children of an Org task.")
 
+(defun ekg-org--internal-tag-p (tag)
+  "Return non-nil when TAG is internal Org task metadata."
+  (or (string-prefix-p ekg-org-state-tag-prefix tag)
+      (string-prefix-p "org/repeat/" tag)
+      (string-prefix-p "org/warn/" tag)
+      (string-prefix-p "org/range/" tag)
+      (member tag (list ekg-org-task-tag
+                        ekg-org-archive-tag
+                        ekg-org-auto-done-tag))))
+
 (defun ekg-org--response-inheritable-tag-p (tag _note)
   "Return non-nil when TAG is not Org task control data."
-  (and (not (string-prefix-p ekg-org-state-tag-prefix tag))
-       (not (member tag (list ekg-org-task-tag ekg-org-archive-tag)))))
+  (not (ekg-org--internal-tag-p tag)))
 
 (add-hook 'ekg-response-tag-filter-functions
           #'ekg-org--response-inheritable-tag-p)
@@ -233,10 +260,15 @@ sequential default.  The note is not saved."
          `(:key ,(car property) :value ,(cdr property))))
       properties))))
 
+(defun ekg-org--allowed-hidden-tags ()
+  "Return `ekg-hidden-tags' excluding Org task structural tags."
+  (seq-difference ekg-hidden-tags
+                  (list ekg-org-task-tag ekg-org-auto-done-tag)))
+
 (defun ekg-org--note-active-p (note)
   "Return whether NOTE is visible to the Org integration.
-Allow the task tag, while respecting other hidden tags."
-  (let ((ekg-hidden-tags (remove ekg-org-task-tag ekg-hidden-tags)))
+Allow Org task structural tags, while respecting other hidden tags."
+  (let ((ekg-hidden-tags (ekg-org--allowed-hidden-tags)))
     (ekg-note-active-p note)))
 
 (defun ekg-org-get-tasks (&optional archive)
@@ -245,7 +277,7 @@ Allow the task tag, while respecting other hidden tags."
 If ARCHIVE is non-nil, fetch archived tasks instead.  If nil, fetch
 active, unarchived, tasks."
   (ekg-connect)
-  (let* ((ekg-hidden-tags (remove ekg-org-task-tag ekg-hidden-tags))
+  (let* ((ekg-hidden-tags (ekg-org--allowed-hidden-tags))
          (all-ids (plist-get (triples-get-type ekg-db ekg-org-task-tag 'tag)
                              :tagged))
          ;; Pre-filter: exclude IDs that have a parent, since we only
@@ -269,7 +301,7 @@ active, unarchived, tasks."
 
 (defun ekg-org-get-child-notes-of-id (id)
   "Fetch child notes of a given note ID."
-  (let ((ekg-hidden-tags (remove ekg-org-task-tag ekg-hidden-tags)))
+  (let ((ekg-hidden-tags (ekg-org--allowed-hidden-tags)))
     (ekg-note-child-notes id t)))
 
 (defun ekg-org-get-child-tasks-of-id (id)
@@ -312,11 +344,8 @@ PARENT is the parent org-element node."
                     'headline
                     `(:level ,(+ 1 (or (org-element-property :level parent) 0))
                              :title ,title
-                             :tags ,(seq-filter
-                                     (lambda (tag) (and (not (string-prefix-p ekg-org-state-tag-prefix tag))
-                                                        (not (string-equal tag ekg-org-task-tag))
-                                                        (not (string-equal tag ekg-org-archive-tag))))
-                                     (ekg-note-tags note))
+                             :tags ,(seq-remove #'ekg-org--internal-tag-p
+                                                (ekg-note-tags note))
                              :todo-keyword ,state
                              ,@(when deadline `(:deadline ,deadline))
                              ,@(when scheduled `(:scheduled ,scheduled))))))
@@ -811,6 +840,9 @@ With `state-only', omit dates and child completion counts."
                               (list (format "%s %s" (cdr field)
                                             (ekg-org--format-task-date
                                              date)))))))
+      (when (and (not (memq 'state-only format))
+                 (member ekg-org-auto-done-tag (ekg-note-tags note)))
+        (setq parts (append parts '("Auto"))))
       (when (> (or (plist-get summary :children) 0) 0)
         (setq parts (append parts
                             (list (format "%d/%d done · %s"
@@ -1545,6 +1577,358 @@ ARCHIVE selects archived tasks.  ROOT-ID focuses on a single task."
   "Format EPOCH seconds as a readable date string."
   (format-time-string "%Y-%m-%d %a" (seconds-to-time epoch)))
 
+;;; Auto-advancing repeating tasks (`org/auto-done')
+
+(defun ekg-org--days-in-month (month year)
+  "Return the number of days in MONTH (1..12) of YEAR."
+  (cond
+   ((memq month '(4 6 9 11)) 30)
+   ((= month 2)
+    (if (and (= (% year 4) 0)
+             (or (/= (% year 100) 0)
+                 (= (% year 400) 0)))
+        29
+      28))
+   (t 31)))
+
+(defun ekg-org--timestamp-has-time-p (epoch)
+  "Return non-nil when EPOCH has a non-midnight local clock time."
+  (let ((d (decode-time (seconds-to-time epoch))))
+    (or (not (zerop (decoded-time-hour d)))
+        (not (zerop (decoded-time-minute d))))))
+
+(defun ekg-org--start-of-day (epoch)
+  "Return the local midnight Unix epoch for the calendar day of EPOCH."
+  (let ((d (decode-time (seconds-to-time epoch))))
+    (time-convert
+     (encode-time (list 0 0 0
+                        (decoded-time-day d)
+                        (decoded-time-month d)
+                        (decoded-time-year d)
+                        nil -1 (decoded-time-zone d)))
+     'integer)))
+
+(defun ekg-org--next-day-start (epoch)
+  "Return the local midnight Unix epoch of the day following EPOCH."
+  (let ((d (decode-time (seconds-to-time epoch))))
+    (time-convert
+     (encode-time (list 0 0 0
+                        (1+ (decoded-time-day d))
+                        (decoded-time-month d)
+                        (decoded-time-year d)
+                        nil -1 (decoded-time-zone d)))
+     'integer)))
+
+(defun ekg-org--timestamp-due-p (epoch &optional now)
+  "Return non-nil when EPOCH is due for auto-advance at NOW.
+Timestamps with an explicit clock time advance once NOW >= EPOCH.
+Date-only timestamps (00:00) stay visible all day and advance after midnight."
+  (let ((now (or now (time-convert (current-time) 'integer))))
+    (if (ekg-org--timestamp-has-time-p epoch)
+        (>= now epoch)
+      (>= now (ekg-org--next-day-start epoch)))))
+
+(defun ekg-org--tag-repeater (tags planning)
+  "Return the repeater string for PLANNING (scheduled or deadline) in TAGS."
+  (let ((prefix (format "org/repeat/%s/" planning)))
+    (when-let* ((tag (seq-find (lambda (tg) (string-prefix-p prefix tg)) tags)))
+      (substring tag (length prefix)))))
+
+(defun ekg-org--tag-range-end (tags planning)
+  "Return the integer range-end epoch for PLANNING in TAGS, or nil."
+  (let ((prefix (format "org/range/%s/" planning)))
+    (when-let* ((tag (seq-find (lambda (tg) (string-prefix-p prefix tg)) tags))
+                (val (string-to-number (substring tag (length prefix)))))
+      (and (> val 0) val))))
+
+(defun ekg-org--set-range-end (tags planning new-end)
+  "Return TAGS with PLANNING range-end replaced by NEW-END."
+  (let ((prefix (format "org/range/%s/" planning)))
+    (append (seq-remove (lambda (tg) (string-prefix-p prefix tg)) tags)
+            (list (format "%s%d" prefix new-end)))))
+
+(defun ekg-org--parse-repeater (str)
+  "Parse Org repeater STR into (KIND COUNT UNIT), or nil."
+  (when (and (stringp str)
+             (string-match "\\`\\(\\.\\+\\|\\+\\+\\|\\+\\)\\([0-9]+\\)\\([hdwmy]\\)\\'"
+                           (string-trim str)))
+    (let ((kind (match-string 1 str))
+          (count (string-to-number (match-string 2 str)))
+          (unit (match-string 3 str)))
+      (when (> count 0)
+        (list kind count unit)))))
+
+(defun ekg-org--add-repeater (epoch count unit)
+  "Advance EPOCH by COUNT of UNIT (h, d, w, m, or y)."
+  (if (string= unit "h")
+      (+ epoch (* count 3600))
+    (let* ((d (decode-time (seconds-to-time epoch)))
+           (sec (decoded-time-second d))
+           (min (decoded-time-minute d))
+           (hour (decoded-time-hour d))
+           (day (decoded-time-day d))
+           (month (decoded-time-month d))
+           (year (decoded-time-year d))
+           (zone (decoded-time-zone d)))
+      (cond
+       ((string= unit "d")
+        (setq day (+ day count)))
+       ((string= unit "w")
+        (setq day (+ day (* count 7))))
+       ((string= unit "m")
+        (let* ((zero-based (+ (1- month) count))
+               (new-year (+ year (/ zero-based 12)))
+               (new-month (1+ (mod zero-based 12)))
+               (max-day (ekg-org--days-in-month new-month new-year)))
+          (setq year new-year
+                month new-month
+                day (min day max-day))))
+       ((string= unit "y")
+        (let* ((new-year (+ year count))
+               (max-day (ekg-org--days-in-month month new-year)))
+          (setq year new-year
+                day (min day max-day)))))
+      (time-convert
+       (encode-time (list sec min hour day month year nil -1 zone))
+       'integer))))
+
+(defun ekg-org--advance-epoch-by-repeater (epoch repeater &optional now)
+  "Advance EPOCH using Org REPEATER to the first occurrence not due at NOW.
+Returns the new integer epoch, or nil if REPEATER is invalid or no change."
+  (when-let* ((parsed (ekg-org--parse-repeater repeater)))
+    (let* ((now (or now (time-convert (current-time) 'integer)))
+           (kind (nth 0 parsed))
+           (count (nth 1 parsed))
+           (unit (nth 2 parsed))
+           (guard 0)
+           (next (if (string= kind ".+")
+                     (let ((base (if (ekg-org--timestamp-has-time-p epoch)
+                                     now
+                                   (ekg-org--start-of-day now))))
+                       (ekg-org--add-repeater base count unit))
+                   epoch)))
+      (while (and (ekg-org--timestamp-due-p next now)
+                  (< guard 5000))
+        (setq next (ekg-org--add-repeater next count unit)
+              guard (1+ guard)))
+      (when (and (> next epoch) (not (ekg-org--timestamp-due-p next now)))
+        next))))
+
+(defun ekg-org--cron-parse-field (field min-val max-val &optional dow-p)
+  "Parse a single 5-field cron FIELD into a sorted list of matching ints, or nil."
+  (let ((parts (split-string field "," t))
+        (result nil)
+        (ok t))
+    (dolist (part parts)
+      (when ok
+        (let* ((step-parts (split-string part "/"))
+               (range-str (car step-parts))
+               (step (if (cdr step-parts)
+                         (string-to-number (cadr step-parts))
+                       1))
+               (lo nil)
+               (hi nil))
+          (cond
+           ((or (> (length step-parts) 2) (<= step 0))
+            (setq ok nil))
+           ((string= range-str "*")
+            (setq lo min-val hi max-val))
+           ((string-match "\\`\\([0-9]+\\)-\\([0-9]+\\)\\'" range-str)
+            (setq lo (string-to-number (match-string 1 range-str))
+                  hi (string-to-number (match-string 2 range-str))))
+           ((string-match "\\`\\([0-9]+\\)\\'" range-str)
+            (setq lo (string-to-number (match-string 1 range-str))
+                  hi (if (cdr step-parts) max-val lo)))
+           (t (setq ok nil)))
+          (when ok
+            (when (and dow-p (= lo 7)) (setq lo 0))
+            (when (and dow-p (= hi 7)) (setq hi 7))
+            (if (or (< lo min-val) (> hi (if dow-p 7 max-val)) (> lo hi))
+                (setq ok nil)
+              (let ((v lo))
+                (while (<= v hi)
+                  (push (if (and dow-p (= v 7)) 0 v) result)
+                  (setq v (+ v step)))))))))
+    (when ok (sort (delete-dups result) #'<))))
+
+(defun ekg-org--advance-epoch-by-cron (cron-expr base-epoch &optional now)
+  "Advance BASE-EPOCH using standard 5-field CRON-EXPR to first non-due epoch at NOW.
+Returns nil if CRON-EXPR is not a standard 5-field expression or cannot match."
+  (let* ((trimmed (string-trim (or cron-expr "")))
+         (fields (split-string trimmed "[[:space:]]+" t)))
+    (when (= (length fields) 5)
+      (let ((mins (ekg-org--cron-parse-field (nth 0 fields) 0 59))
+            (hours (ekg-org--cron-parse-field (nth 1 fields) 0 23))
+            (doms (ekg-org--cron-parse-field (nth 2 fields) 1 31))
+            (months (ekg-org--cron-parse-field (nth 3 fields) 1 12))
+            (dows (ekg-org--cron-parse-field (nth 4 fields) 0 6 t))
+            (dom-star (string= (nth 2 fields) "*"))
+            (dow-star (string= (nth 4 fields) "*"))
+            (now (or now (time-convert (current-time) 'integer))))
+        (when (and mins hours doms months dows)
+          (let* ((has-time (ekg-org--timestamp-has-time-p base-epoch))
+                 (base-d (decode-time (seconds-to-time base-epoch)))
+                 (zone (decoded-time-zone base-d))
+                 (start-day (if has-time
+                                (ekg-org--start-of-day (max base-epoch now))
+                              (ekg-org--start-of-day now)))
+                 (found nil)
+                 (day-offset 0))
+            (while (and (not found) (< day-offset 1826))
+              (let* ((cand-day (+ start-day (* day-offset 86400)))
+                     (d (decode-time (seconds-to-time cand-day)))
+                     (year (decoded-time-year d))
+                     (month (decoded-time-month d))
+                     (day (decoded-time-day d))
+                     (dow (decoded-time-dow d))
+                     (day-match (cond
+                                 ((and dom-star dow-star) t)
+                                 (dom-star (memq dow dows))
+                                 (dow-star (memq day doms))
+                                 (t (or (memq day doms) (memq dow dows))))))
+                (when (and (memq month months) day-match)
+                  (if (not has-time)
+                      (let ((ep (time-convert
+                                 (encode-time (list 0 0 0 day month year nil -1 zone))
+                                 'integer)))
+                        (when (and (> ep base-epoch)
+                                   (not (ekg-org--timestamp-due-p ep now)))
+                          (setq found ep)))
+                    (dolist (hr hours)
+                      (unless found
+                        (dolist (mn mins)
+                          (unless found
+                            (let ((ep (time-convert
+                                       (encode-time (list 0 mn hr day month year nil -1 zone))
+                                       'integer)))
+                              (when (and (> ep base-epoch)
+                                         (not (ekg-org--timestamp-due-p ep now)))
+                                (setq found ep))))))))))
+              (setq day-offset (1+ day-offset)))
+            found))))))
+
+(defun ekg-org--auto-advance-note (note &optional now)
+  "Auto-advance NOTE in place if tagged `org/auto-done', repeating, and due at NOW.
+Returns non-nil when NOTE was modified."
+  (let* ((now (or now (time-convert (current-time) 'integer)))
+         (tags (ekg-note-tags note))
+         (props (ekg-note-properties note)))
+    (when (and (ekg-org--org-note-p note)
+               (member ekg-org-auto-done-tag tags)
+               (not (member ekg-org-archive-tag tags))
+               (not (member ekg-trash-tag tags))
+               (not (ekg-org-task-done-p note)))
+      (let* ((sched (plist-get props :org/scheduled))
+             (dead (plist-get props :org/deadline))
+             (sched-rep (ekg-org--tag-repeater tags "scheduled"))
+             (dead-rep (ekg-org--tag-repeater tags "deadline"))
+             (cron-expr (let ((v (ekg-org-get-property note "REPEAT_CRON")))
+                          (and (stringp v) (not (string-empty-p (string-trim v))) (string-trim v))))
+             (cron-dead-p (let ((v (ekg-org-get-property note "REPEAT_DEADLINE")))
+                            (and (stringp v) (string= (downcase (string-trim v)) "t"))))
+             (has-repeat (or sched-rep dead-rep cron-expr cron-dead-p)))
+        (when has-repeat
+          (let ((new-sched sched)
+                (new-dead dead)
+                (changed nil))
+            ;; 1. Advance scheduled if due.
+            (when (and (numberp sched) (> sched 0)
+                       (ekg-org--timestamp-due-p sched now))
+              (let ((next (cond
+                           (cron-expr (ekg-org--advance-epoch-by-cron cron-expr sched now))
+                           (sched-rep (ekg-org--advance-epoch-by-repeater sched sched-rep now))
+                           (t nil))))
+                (when (and next (> next sched))
+                  (setq new-sched next
+                        changed t)
+                  (when-let* ((range-end (ekg-org--tag-range-end tags "scheduled")))
+                    (when (> range-end sched)
+                      (setq tags (ekg-org--set-range-end
+                                  tags "scheduled" (+ next (- range-end sched))))))
+                  (when cron-expr
+                    (ekg-org-set-property
+                     note "REPEAT_ANCHOR"
+                     (format-time-string "%Y-%m-%d" (seconds-to-time next)))))))
+            ;; 2. Advance deadline if due (or shift along with scheduled when not independently repeating).
+            (when (and (numberp dead) (> dead 0))
+              (let ((next (cond
+                           ((and cron-expr cron-dead-p
+                                 (ekg-org--timestamp-due-p dead now))
+                            (ekg-org--advance-epoch-by-cron cron-expr dead now))
+                           ((and dead-rep (ekg-org--timestamp-due-p dead now))
+                            (ekg-org--advance-epoch-by-repeater dead dead-rep now))
+                           ((and (numberp sched) (> sched 0)
+                                 (numberp new-sched) (> new-sched sched)
+                                 (not dead-rep) (not cron-dead-p))
+                            (+ dead (- new-sched sched)))
+                           (t nil))))
+                (when (and next (> next dead))
+                  (setq new-dead next
+                        changed t)
+                  (when-let* ((range-end (ekg-org--tag-range-end tags "deadline")))
+                    (when (> range-end dead)
+                      (setq tags (ekg-org--set-range-end
+                                  tags "deadline" (+ next (- range-end dead))))))
+                  (when (and cron-expr cron-dead-p)
+                    (ekg-org-set-property
+                     note "REPEAT_DEADLINE_ANCHOR"
+                     (format-time-string "%Y-%m-%d" (seconds-to-time next)))))))
+            (when changed
+              (let ((updated-props (ekg-note-properties note)))
+                (when (and (numberp new-sched) (not (equal new-sched sched)))
+                  (setq updated-props (plist-put updated-props :org/scheduled new-sched)))
+                (when (and (numberp new-dead) (not (equal new-dead dead)))
+                  (setq updated-props (plist-put updated-props :org/deadline new-dead)))
+                (setf (ekg-note-properties note) updated-props)
+                (setf (ekg-note-tags note) tags))
+              t)))))))
+
+;;;###autoload
+(defun ekg-org-auto-advance-tasks (&optional interactive-p)
+  "Advance all due repeating tasks tagged `org/auto-done'.
+Returns the number of tasks updated.  When INTERACTIVE-P is non-nil,
+report the count in the echo area."
+  (interactive (list t))
+  (ekg-connect)
+  (let* ((now (time-convert (current-time) 'integer))
+         (ids (plist-get (triples-get-type ekg-db ekg-org-auto-done-tag 'tag)
+                         :tagged))
+         (updated 0))
+    (let ((ekg-org--inhibit-view-refresh t))
+      (dolist (id ids)
+        (when-let* ((note (ekg-get-note-with-id id)))
+          (when (and (ekg-org--note-active-p note)
+                     (ekg-org--auto-advance-note note now))
+            (ekg-save-note note)
+            (setq updated (1+ updated))))))
+    (when (> updated 0)
+      (ekg-org-view--refresh-all)
+      (ekg-org-revert-buffers nil))
+    (when interactive-p
+      (message "Auto-advanced %d task%s" updated (if (= updated 1) "" "s")))
+    updated))
+
+;;;###autoload
+(defun ekg-org-toggle-auto-done ()
+  "Toggle `org/auto-done' on the current Org task."
+  (interactive)
+  (let ((note (ekg-current-note-or-error-expanded)))
+    (unless (ekg-org--org-note-p note)
+      (user-error "This action requires an Org task"))
+    (let* ((tags (ekg-note-tags note))
+           (enabled (not (member ekg-org-auto-done-tag tags))))
+      (setf (ekg-note-tags note)
+            (if enabled
+                (cons ekg-org-auto-done-tag tags)
+              (remove ekg-org-auto-done-tag tags)))
+      (unless (or ekg-edit-mode ekg-capture-mode)
+        (ekg-org-view--save-tags note)
+        (when (and (derived-mode-p 'ekg-notes-mode)
+                   (not (derived-mode-p 'ekg-org-view-mode)))
+          (ekg-notes-refresh)))
+      (message "Auto-done %s for task"
+               (if enabled "enabled" "disabled")))))
+
 (defun ekg-org-initialize ()
   "Initialize the ekg-org integration.
 
@@ -1564,7 +1948,18 @@ registers tools for interacting with org tasks."
     (add-to-list 'ekg-agent-extra-tools ekg-agent-org-tool-add-task)
     (add-to-list 'ekg-agent-extra-tools ekg-agent-org-tool-create-plan)
     (add-to-list 'ekg-agent-extra-tools ekg-agent-org-tool-set-status)
-    (add-to-list 'ekg-agent-extra-tools ekg-agent-org-tool-list-items)))
+    (add-to-list 'ekg-agent-extra-tools ekg-agent-org-tool-list-items))
+  (when ekg-org-auto-done-enabled
+    (ignore-errors (ekg-org-auto-advance-tasks))
+    (when (timerp ekg-org--auto-done-timer)
+      (cancel-timer ekg-org--auto-done-timer))
+    (when (and (numberp ekg-org-auto-done-interval)
+               (> ekg-org-auto-done-interval 0))
+      (setq ekg-org--auto-done-timer
+            (run-with-timer ekg-org-auto-done-interval
+                            ekg-org-auto-done-interval
+                            (lambda ()
+                              (ignore-errors (ekg-org-auto-advance-tasks))))))))
 
 (provide 'ekg-org)
 ;;; ekg-org.el ends here

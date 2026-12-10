@@ -120,7 +120,7 @@ If the ref has existing notes, choose from the existing. TAGS is
 optional, and it should be a list."
   (interactive "MREF: \nMTitle: \n")
   (ekg-connect)
-  (let* ((cleaned-title (string-replace "," "" title))
+  (let* ((cleaned-title (string-trim title))
          ;; 1. Customize your default global tags here
          (default-global-tags '("captured-ref" "quick-note"))
          (final-tags (append tags default-global-tags))
