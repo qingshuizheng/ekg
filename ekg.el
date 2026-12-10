@@ -1299,7 +1299,7 @@ With `text-fallback', use the text when the title is absent, or
 the fallback text."
   (let* ((titles (plist-get (ekg-note-properties note) :titled/title))
          (title (if (stringp titles) titles
-                  (mapconcat #'identity titles ", "))))
+                  (mapconcat #'identity titles "\n"))))
     (cond
      ((not (string-empty-p (string-trim title)))
       (ekg-display--format (propertize title 'face 'ekg-title) numwords format))
@@ -2028,10 +2028,31 @@ file.  If not, an error will be thrown."
   ;; properties it has, but we probably will need to do this in the future.
   (triples-subjects-of-type ekg-db 'ekg-property))
 
+(defun ekg--read-multiline-titles (prompt titles)
+  "Read one or more titles with PROMPT, initialized from TITLES.
+Multiple titles are separated strictly by newlines so individual
+titles may contain English or Chinese commas.  Press `C-j' or
+`S-RET' to insert a newline and `RET' to finish."
+  (let ((map (copy-keymap minibuffer-local-map))
+        (initial (cond ((null titles) "")
+                       ((listp titles) (mapconcat #'identity titles "\n"))
+                       (t (format "%s" titles)))))
+    (define-key map (kbd "C-j") #'newline)
+    (define-key map (kbd "S-<return>") #'newline)
+    (define-key map (kbd "S-RET") #'newline)
+    (let ((input (read-from-minibuffer prompt initial map)))
+      (seq-uniq
+       (delq nil
+             (mapcar (lambda (line)
+                       (let ((trimmed (string-trim line)))
+                         (unless (string-empty-p trimmed) trimmed)))
+                     (split-string input "\n")))))))
+
 (defun ekg-note-edit-property ()
   "Edit a property of the current note.
 If the property is a multiple-value property, the user will be able to
-edit it as a comma separated list."
+edit it as a comma separated list, except `titled/title' which is
+newline-separated so titles may contain commas."
   (interactive nil ekg-capture-mode ekg-edit-mode)
   (unless ekg-note
     (error "No note to edit"))
@@ -2042,21 +2063,31 @@ edit it as a comma separated list."
                                        (ekg-note-available-properties ekg-note))))
          (property (assoc (completing-read "Property to edit: " property-alist nil t)
                           property-alist))
+         (prop-sym (cdr property))
+         (title-p (memq prop-sym '(titled/title :titled/title)))
          (property-single-valued
-          (or (eq (cdr property) 'resource) (plist-get (triples-get-type ekg-db (cdr property) 'base) :unique)))
-         (current-value (pcase (cdr property)
+          (or (eq prop-sym 'resource)
+              (plist-get (triples-get-type ekg-db prop-sym 'base) :unique)))
+         (current-value (pcase prop-sym
                           ('resource (format "%s" (ekg-note-id ekg-note)))
                           ('tagged/tag (ekg-note-tags ekg-note))
-                          (_ (plist-get (ekg-note-properties ekg-note) (cdr property)))))
-         (new-value (read-string (format "%s: " (car property))
-                                 (if (listp current-value)
-                                     (mapconcat #'identity current-value ", ")
-                                   current-value))))
-    (unless (eq (not property-single-valued)
-                (listp current-value))
+                          ((or 'titled/title :titled/title)
+                           (plist-get (ekg-note-properties ekg-note) :titled/title))
+                          (_ (plist-get (ekg-note-properties ekg-note) prop-sym))))
+         (new-value (if title-p
+                        (ekg--read-multiline-titles
+                         (format "%s (one per line, C-j for newline): " (car property))
+                         current-value)
+                      (read-string (format "%s: " (car property))
+                                   (if (listp current-value)
+                                       (mapconcat #'identity current-value ", ")
+                                     current-value)))))
+    (unless (or title-p
+                (eq (not property-single-valued)
+                    (listp current-value)))
       (error "Property %s must be %s-valued" (car property)
              (if property-single-valued "single" "multi")))
-    (pcase (cdr property)
+    (pcase prop-sym
       ('resource
        (setf (ekg-note-id ekg-note)
              (if (string-empty-p new-value)
@@ -2067,9 +2098,12 @@ edit it as a comma separated list."
              (if (string-empty-p new-value)
                  nil
                (seq-uniq (split-string new-value ", " t "[[:space:]]*")))))
+      ((or 'titled/title :titled/title)
+       (setf (ekg-note-properties ekg-note)
+             (plist-put (ekg-note-properties ekg-note) :titled/title new-value)))
       (_ (setf (ekg-note-properties ekg-note)
                (plist-put (ekg-note-properties ekg-note)
-                          (cdr property)
+                          prop-sym
                           (if property-single-valued
                               new-value
                             (split-string new-value ", " t "[[:space:]]*"))))))
