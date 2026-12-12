@@ -1808,7 +1808,9 @@ Returns nil if CRON-EXPR is not a standard 5-field expression or cannot match."
             found))))))
 
 (defun ekg-org--auto-advance-note (note &optional now)
-  "Auto-advance NOTE in place if tagged `org/auto-done', repeating, and due at NOW.
+  "Auto-complete NOTE in place if tagged `org/auto-done' and due at NOW.
+Repeating tasks advance to the next cycle; non-repeating tasks are
+marked done once all present planning timestamps are due.
 Returns non-nil when NOTE was modified."
   (let* ((now (or now (time-convert (current-time) 'integer)))
          (tags (ekg-note-tags note))
@@ -1827,7 +1829,20 @@ Returns non-nil when NOTE was modified."
              (cron-dead-p (let ((v (ekg-org-get-property note "REPEAT_DEADLINE")))
                             (and (stringp v) (string= (downcase (string-trim v)) "t"))))
              (has-repeat (or sched-rep dead-rep cron-expr cron-dead-p)))
-        (when has-repeat
+        (if (not has-repeat)
+            (let ((has-sched (and (numberp sched) (> sched 0)))
+                  (has-dead (and (numberp dead) (> dead 0))))
+              (when (and (or has-sched has-dead)
+                         (or (not has-sched) (ekg-org--timestamp-due-p sched now))
+                         (or (not has-dead) (ekg-org--timestamp-due-p dead now)))
+                (let ((done-kw (downcase (or (car (ekg-org--done-keywords)) "done"))))
+                  (setf (ekg-note-tags note)
+                        (cons (concat ekg-org-state-tag-prefix done-kw)
+                              (seq-remove
+                               (lambda (tag)
+                                 (string-prefix-p ekg-org-state-tag-prefix tag))
+                               tags))))
+                t))
           (let ((new-sched sched)
                 (new-dead dead)
                 (changed nil))
@@ -1885,9 +1900,10 @@ Returns non-nil when NOTE was modified."
 
 ;;;###autoload
 (defun ekg-org-auto-advance-tasks (&optional interactive-p)
-  "Advance all due repeating tasks tagged `org/auto-done'.
-Returns the number of tasks updated.  When INTERACTIVE-P is non-nil,
-report the count in the echo area."
+  "Auto-complete all due tasks tagged `org/auto-done'.
+Repeating tasks advance to the next cycle; non-repeating tasks are
+marked done.  Returns the number of tasks updated.  When INTERACTIVE-P
+is non-nil, report the count in the echo area."
   (interactive (list t))
   (ekg-connect)
   (let* ((now (time-convert (current-time) 'integer))
