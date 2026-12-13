@@ -405,26 +405,47 @@ an ekg-note and returns nil to exclude it."
 
 (defun ekg-org-change-state (new-state)
   "Change the current task to NEW-STATE from `org-todo-keywords'.
-While editing, change the note in memory; otherwise persist just its tags."
+While editing, change the note in memory; otherwise persist its tags.
+When transitioning a repeating task to a completed keyword, advance its
+planning timestamps to the next cycle, keep it in an open TODO state,
+and save the full note."
   (interactive
    (list (completing-read "New state: " (ekg-org--todo-keywords) nil t)))
   (unless (member new-state (ekg-org--todo-keywords))
     (user-error "Unknown TODO state: %s" new-state))
-  (let ((note (ekg-current-note-or-error-expanded)))
+  (let* ((note (ekg-current-note-or-error-expanded))
+         (prev-state (ekg-org-task-state note)))
     (unless (ekg-org--org-note-p note)
       (user-error "This action requires an Org task"))
-    (setf (ekg-note-tags note)
-          (cons (concat ekg-org-state-tag-prefix (downcase new-state))
-                (seq-remove
-                 (lambda (tag)
-                   (string-prefix-p ekg-org-state-tag-prefix tag))
-                 (ekg-note-tags note))))
-    (unless (or ekg-edit-mode ekg-capture-mode)
-      (ekg-org-view--save-tags note)
-      ;; Task views refresh and preserve selection through the save hook.
-      (when (and (derived-mode-p 'ekg-notes-mode)
-                 (not (derived-mode-p 'ekg-org-view-mode)))
-        (ekg-notes-refresh)))))
+    (if (and (member new-state (ekg-org--done-keywords))
+             (ekg-org--advance-on-completion note))
+        (let ((open-state (if (and prev-state
+                                   (not (member prev-state (ekg-org--done-keywords))))
+                              prev-state
+                            (ekg-org--initial-state))))
+          (setf (ekg-note-tags note)
+                (cons (concat ekg-org-state-tag-prefix (downcase open-state))
+                      (seq-remove
+                       (lambda (tag)
+                         (string-prefix-p ekg-org-state-tag-prefix tag))
+                       (ekg-note-tags note))))
+          (unless (or ekg-edit-mode ekg-capture-mode)
+            (ekg-save-note note)
+            (when (and (derived-mode-p 'ekg-notes-mode)
+                       (not (derived-mode-p 'ekg-org-view-mode)))
+              (ekg-notes-refresh))))
+      (setf (ekg-note-tags note)
+            (cons (concat ekg-org-state-tag-prefix (downcase new-state))
+                  (seq-remove
+                   (lambda (tag)
+                     (string-prefix-p ekg-org-state-tag-prefix tag))
+                   (ekg-note-tags note))))
+      (unless (or ekg-edit-mode ekg-capture-mode)
+        (ekg-org-view--save-tags note)
+        ;; Task views refresh and preserve selection through the save hook.
+        (when (and (derived-mode-p 'ekg-notes-mode)
+                   (not (derived-mode-p 'ekg-org-view-mode)))
+          (ekg-notes-refresh))))))
 
 (defun ekg-org-capture (title)
   "Capture a new org task with TITLE into EKG."
@@ -1692,8 +1713,31 @@ Date-only timestamps (00:00) stay visible all day and advance after midnight."
        (encode-time (list sec min hour day month year nil -1 zone))
        'integer))))
 
-(defun ekg-org--advance-epoch-by-repeater (epoch repeater &optional now)
-  "Advance EPOCH using Org REPEATER to the first occurrence not due at NOW.
+(defun ekg-org--calendar-day-delta (from-epoch to-epoch)
+  "Return the signed local calendar-day difference from FROM-EPOCH to TO-EPOCH."
+  (- (time-to-days (seconds-to-time to-epoch))
+     (time-to-days (seconds-to-time from-epoch))))
+
+(defun ekg-org--shift-epoch-by-days (epoch days)
+  "Shift EPOCH by DAYS local calendar days, preserving clock time or date-only.
+Date-only (00:00) timestamps stay 00:00 across DST transitions."
+  (if (= days 0)
+      epoch
+    (let* ((d (decode-time (seconds-to-time epoch)))
+           (sec (decoded-time-second d))
+           (min (decoded-time-minute d))
+           (hour (decoded-time-hour d))
+           (day (+ (decoded-time-day d) days))
+           (month (decoded-time-month d))
+           (year (decoded-time-year d)))
+      (time-convert
+       (encode-time (list sec min hour day month year nil -1 nil))
+       'integer))))
+
+(defun ekg-org--advance-epoch-by-repeater (epoch repeater &optional now min-one-cycle)
+  "Advance EPOCH using Org REPEATER to the next occurrence relative to NOW.
+When MIN-ONE-CYCLE is non-nil (manual completion), always advance at least
+one cycle even if EPOCH is not yet due at NOW.
 Returns the new integer epoch, or nil if REPEATER is invalid or no change."
   (when-let* ((parsed (ekg-org--parse-repeater repeater)))
     (let* ((now (or now (time-convert (current-time) 'integer)))
@@ -1701,18 +1745,26 @@ Returns the new integer epoch, or nil if REPEATER is invalid or no change."
            (count (nth 1 parsed))
            (unit (nth 2 parsed))
            (guard 0)
-           (next (if (string= kind ".+")
-                     (let ((base (if (ekg-org--timestamp-has-time-p epoch)
-                                     now
-                                   (ekg-org--start-of-day now))))
-                       (ekg-org--add-repeater base count unit))
-                   epoch)))
-      (while (and (ekg-org--timestamp-due-p next now)
-                  (< guard 5000))
-        (setq next (ekg-org--add-repeater next count unit)
-              guard (1+ guard)))
-      (when (and (> next epoch) (not (ekg-org--timestamp-due-p next now)))
-        next))))
+           (next (cond
+                  ((string= kind ".+")
+                   (let ((base (if (ekg-org--timestamp-has-time-p epoch)
+                                   now
+                                 (ekg-org--start-of-day now))))
+                     (ekg-org--add-repeater base count unit)))
+                  (min-one-cycle
+                   (ekg-org--add-repeater epoch count unit))
+                  (t epoch))))
+      (unless (and min-one-cycle (string= kind "+"))
+        (while (and (ekg-org--timestamp-due-p next now)
+                    (< guard 5000))
+          (setq next (ekg-org--add-repeater next count unit)
+                guard (1+ guard))))
+      (cond
+       (min-one-cycle
+        (when (and (numberp next) (> next 0) (not (equal next epoch)))
+          next))
+       ((and (> next epoch) (not (ekg-org--timestamp-due-p next now)))
+        next)))))
 
 (defun ekg-org--cron-parse-field (field min-val max-val &optional dow-p)
   "Parse a single 5-field cron FIELD into a sorted list of matching ints, or nil."
@@ -1769,9 +1821,7 @@ Returns nil if CRON-EXPR is not a standard 5-field expression or cannot match."
           (let* ((has-time (ekg-org--timestamp-has-time-p base-epoch))
                  (base-d (decode-time (seconds-to-time base-epoch)))
                  (zone (decoded-time-zone base-d))
-                 (start-day (if has-time
-                                (ekg-org--start-of-day (max base-epoch now))
-                              (ekg-org--start-of-day now)))
+                 (start-day (ekg-org--start-of-day (max base-epoch now)))
                  (found nil)
                  (day-offset 0))
             (while (and (not found) (< day-offset 1826))
@@ -1807,6 +1857,119 @@ Returns nil if CRON-EXPR is not a standard 5-field expression or cannot match."
               (setq day-offset (1+ day-offset)))
             found))))))
 
+(defun ekg-org--advance-repeating-note (note now manual-p)
+  "Advance repeating planning timestamps on NOTE relative to NOW.
+When MANUAL-P is non-nil (manual completion), advance even when not yet due
+(at least one cycle).  Pure DEADLINE tasks never fabricate `:org/scheduled'.
+When both SCHEDULED and DEADLINE exist and only one side repeats, the
+non-repeating sibling shifts by the exact local calendar-day delta while
+preserving its clock time or date-only (00:00) attribute.
+Returns non-nil when NOTE was modified."
+  (let* ((tags (ekg-note-tags note))
+         (props (ekg-note-properties note))
+         (sched (plist-get props :org/scheduled))
+         (dead (plist-get props :org/deadline))
+         (has-sched (and (numberp sched) (> sched 0)))
+         (has-dead (and (numberp dead) (> dead 0)))
+         (sched-rep (ekg-org--tag-repeater tags "scheduled"))
+         (dead-rep (ekg-org--tag-repeater tags "deadline"))
+         (cron-expr (let ((v (ekg-org-get-property note "REPEAT_CRON")))
+                      (and (stringp v)
+                           (not (string-empty-p (string-trim v)))
+                           (string-trim v))))
+         (cron-dead-p (let ((v (ekg-org-get-property note "REPEAT_DEADLINE")))
+                        (and (stringp v)
+                             (string= (downcase (string-trim v)) "t"))))
+         (sched-repeats-p (and has-sched (or sched-rep cron-expr)))
+         (dead-repeats-p (and has-dead (or dead-rep (and cron-expr cron-dead-p))))
+         (new-sched sched)
+         (new-dead dead)
+         (changed nil))
+    ;; 1. Advance SCHEDULED if it repeats (and is due, unless MANUAL-P).
+    (when (and sched-repeats-p
+               (or manual-p (ekg-org--timestamp-due-p sched now)))
+      (let ((next (cond
+                   (cron-expr (ekg-org--advance-epoch-by-cron cron-expr sched now))
+                   (sched-rep (ekg-org--advance-epoch-by-repeater sched sched-rep now manual-p))
+                   (t nil))))
+        (when (and next (not (equal next sched)) (or manual-p (> next sched)))
+          (setq new-sched next
+                changed t)
+          (when-let* ((range-end (ekg-org--tag-range-end tags "scheduled")))
+            (when (> range-end sched)
+              (setq tags (ekg-org--set-range-end
+                          tags "scheduled" (+ next (- range-end sched))))))
+          (when cron-expr
+            (ekg-org-set-property
+             note "REPEAT_ANCHOR"
+             (format-time-string "%Y-%m-%d" (seconds-to-time next)))))))
+    ;; 2. Advance DEADLINE if it repeats, or shift by local calendar-day delta
+    ;;    when paired with a repeating SCHEDULED.
+    (when has-dead
+      (let ((next (cond
+                   ((and dead-repeats-p
+                         (or manual-p (ekg-org--timestamp-due-p dead now)))
+                    (cond
+                     ((and cron-expr cron-dead-p)
+                      (ekg-org--advance-epoch-by-cron cron-expr dead now))
+                     (dead-rep
+                      (ekg-org--advance-epoch-by-repeater dead dead-rep now manual-p))
+                     (t nil)))
+                   ((and has-sched
+                         (numberp new-sched)
+                         (not (equal new-sched sched))
+                         (not dead-repeats-p))
+                    (let ((delta-days (ekg-org--calendar-day-delta sched new-sched)))
+                      (when (/= delta-days 0)
+                        (ekg-org--shift-epoch-by-days dead delta-days))))
+                   (t nil))))
+        (when (and next (not (equal next dead)) (or manual-p (> next dead)))
+          (setq new-dead next
+                changed t)
+          (when-let* ((range-end (ekg-org--tag-range-end tags "deadline")))
+            (when (> range-end dead)
+              (setq tags (ekg-org--set-range-end
+                          tags "deadline" (+ next (- range-end dead))))))
+          (when (and cron-expr cron-dead-p)
+            (ekg-org-set-property
+             note "REPEAT_DEADLINE_ANCHOR"
+             (format-time-string "%Y-%m-%d" (seconds-to-time next)))))))
+    ;; 3. Symmetric paired shift: when only DEADLINE repeats and SCHEDULED
+    ;;    exists without its own repeater, shift SCHEDULED by the exact
+    ;;    local calendar-day delta.
+    (when (and has-sched
+               (not sched-repeats-p)
+               has-dead
+               (numberp new-dead)
+               (not (equal new-dead dead)))
+      (let ((delta-days (ekg-org--calendar-day-delta dead new-dead)))
+        (when (/= delta-days 0)
+          (let ((shifted (ekg-org--shift-epoch-by-days sched delta-days)))
+            (when (and shifted (not (equal shifted sched)))
+              (setq new-sched shifted
+                    changed t)
+              (when-let* ((range-end (ekg-org--tag-range-end tags "scheduled")))
+                (when (> range-end sched)
+                  (setq tags (ekg-org--set-range-end
+                              tags "scheduled" (+ shifted (- range-end sched)))))))))))
+    (when changed
+      (let ((updated-props (ekg-note-properties note)))
+        ;; Only update properties that already existed (never fabricate :org/scheduled).
+        (when (and has-sched (numberp new-sched) (not (equal new-sched sched)))
+          (setq updated-props (plist-put updated-props :org/scheduled new-sched)))
+        (when (and has-dead (numberp new-dead) (not (equal new-dead dead)))
+          (setq updated-props (plist-put updated-props :org/deadline new-dead)))
+        (setf (ekg-note-properties note) updated-props)
+        (setf (ekg-note-tags note) tags))
+      t)))
+
+(defun ekg-org--advance-on-completion (note &optional now)
+  "Advance repeating planning timestamps on NOTE upon manual completion at NOW.
+Returns non-nil if NOTE is a repeating task whose timestamps were advanced."
+  (let ((now (or now (time-convert (current-time) 'integer))))
+    (when (ekg-org--org-note-p note)
+      (ekg-org--advance-repeating-note note now t))))
+
 (defun ekg-org--auto-advance-note (note &optional now)
   "Auto-complete NOTE in place if tagged `org/auto-done' and due at NOW.
 Repeating tasks advance to the next cycle; non-repeating tasks are
@@ -1825,9 +1988,12 @@ Returns non-nil when NOTE was modified."
              (sched-rep (ekg-org--tag-repeater tags "scheduled"))
              (dead-rep (ekg-org--tag-repeater tags "deadline"))
              (cron-expr (let ((v (ekg-org-get-property note "REPEAT_CRON")))
-                          (and (stringp v) (not (string-empty-p (string-trim v))) (string-trim v))))
+                          (and (stringp v)
+                               (not (string-empty-p (string-trim v)))
+                               (string-trim v))))
              (cron-dead-p (let ((v (ekg-org-get-property note "REPEAT_DEADLINE")))
-                            (and (stringp v) (string= (downcase (string-trim v)) "t"))))
+                            (and (stringp v)
+                                 (string= (downcase (string-trim v)) "t"))))
              (has-repeat (or sched-rep dead-rep cron-expr cron-dead-p)))
         (if (not has-repeat)
             (let ((has-sched (and (numberp sched) (> sched 0)))
@@ -1843,60 +2009,7 @@ Returns non-nil when NOTE was modified."
                                  (string-prefix-p ekg-org-state-tag-prefix tag))
                                tags))))
                 t))
-          (let ((new-sched sched)
-                (new-dead dead)
-                (changed nil))
-            ;; 1. Advance scheduled if due.
-            (when (and (numberp sched) (> sched 0)
-                       (ekg-org--timestamp-due-p sched now))
-              (let ((next (cond
-                           (cron-expr (ekg-org--advance-epoch-by-cron cron-expr sched now))
-                           (sched-rep (ekg-org--advance-epoch-by-repeater sched sched-rep now))
-                           (t nil))))
-                (when (and next (> next sched))
-                  (setq new-sched next
-                        changed t)
-                  (when-let* ((range-end (ekg-org--tag-range-end tags "scheduled")))
-                    (when (> range-end sched)
-                      (setq tags (ekg-org--set-range-end
-                                  tags "scheduled" (+ next (- range-end sched))))))
-                  (when cron-expr
-                    (ekg-org-set-property
-                     note "REPEAT_ANCHOR"
-                     (format-time-string "%Y-%m-%d" (seconds-to-time next)))))))
-            ;; 2. Advance deadline if due (or shift along with scheduled when not independently repeating).
-            (when (and (numberp dead) (> dead 0))
-              (let ((next (cond
-                           ((and cron-expr cron-dead-p
-                                 (ekg-org--timestamp-due-p dead now))
-                            (ekg-org--advance-epoch-by-cron cron-expr dead now))
-                           ((and dead-rep (ekg-org--timestamp-due-p dead now))
-                            (ekg-org--advance-epoch-by-repeater dead dead-rep now))
-                           ((and (numberp sched) (> sched 0)
-                                 (numberp new-sched) (> new-sched sched)
-                                 (not dead-rep) (not cron-dead-p))
-                            (+ dead (- new-sched sched)))
-                           (t nil))))
-                (when (and next (> next dead))
-                  (setq new-dead next
-                        changed t)
-                  (when-let* ((range-end (ekg-org--tag-range-end tags "deadline")))
-                    (when (> range-end dead)
-                      (setq tags (ekg-org--set-range-end
-                                  tags "deadline" (+ next (- range-end dead))))))
-                  (when (and cron-expr cron-dead-p)
-                    (ekg-org-set-property
-                     note "REPEAT_DEADLINE_ANCHOR"
-                     (format-time-string "%Y-%m-%d" (seconds-to-time next)))))))
-            (when changed
-              (let ((updated-props (ekg-note-properties note)))
-                (when (and (numberp new-sched) (not (equal new-sched sched)))
-                  (setq updated-props (plist-put updated-props :org/scheduled new-sched)))
-                (when (and (numberp new-dead) (not (equal new-dead dead)))
-                  (setq updated-props (plist-put updated-props :org/deadline new-dead)))
-                (setf (ekg-note-properties note) updated-props)
-                (setf (ekg-note-tags note) tags))
-              t)))))))
+          (ekg-org--advance-repeating-note note now nil))))))
 
 ;;;###autoload
 (defun ekg-org-auto-advance-tasks (&optional interactive-p)

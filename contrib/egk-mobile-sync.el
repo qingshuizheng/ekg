@@ -42,6 +42,8 @@
 (declare-function ekg-note-modified-time "ekg" (note))
 (defvar ekg-db)
 (declare-function ekg-save-note "ekg" (note))
+(declare-function org-link-set-parameters "ol" (type &rest parameters))
+(declare-function org-open-file "org" (path &optional in-emacs line search))
 (declare-function plz "plz" (method url &rest args))
 (declare-function triples-subjects-of-type "triples" (db type))
 
@@ -75,6 +77,12 @@
                     (or (getenv "XDG_CACHE_HOME") "~/Library/Caches"))
   "Where the cursor and per-note revisions are stored."
   :type 'file)
+
+(defcustom egk-mobile-sync-files-cache-dir
+  (expand-file-name "egk-mobile-sync/files"
+                    (or (getenv "XDG_CACHE_HOME") "~/Library/Caches"))
+  "Local cache directory for downloaded `ekg-file:' attachments."
+  :type 'directory)
 
 (defconst egk-mobile-sync--batch 100
   "Mutations per push request.")
@@ -269,9 +277,10 @@ numbers, so everything is normalised before it is stored or sent."
                                0))
             ("repeat_cron" . ,(or (ekg-org-get-property note "REPEAT_CRON") ""))
             ("repeat_anchor" . ,(or (ekg-org-get-property note "REPEAT_ANCHOR") ""))
+            ("repeat_day_and" . ,(equal (ekg-org-get-property note "REPEAT_DAY_AND") "t"))
             ("repeat_deadline" . ,(or (ekg-org-get-property note "REPEAT_DEADLINE") ""))
             ("repeat_deadline_anchor" . ,(or (ekg-org-get-property note "REPEAT_DEADLINE_ANCHOR") ""))
-            ("repeat_day_and" . ,(equal (ekg-org-get-property note "REPEAT_DAY_AND") "t"))
+            ("repeat_deadline_and" . ,(equal (ekg-org-get-property note "REPEAT_DEADLINE_AND") "t"))
             ("repeat_filter" . ,(or (ekg-org-get-property note "REPEAT_FILTER") ""))
             ("deleted" . :json-false)))))))
 
@@ -279,9 +288,10 @@ numbers, so everything is normalised before it is stored or sent."
   "Copy REPEAT_* values from server ALIST onto NOTE."
   (dolist (pair '(("REPEAT_CRON" . repeat_cron)
                   ("REPEAT_ANCHOR" . repeat_anchor)
+                  ("REPEAT_DAY_AND" . repeat_day_and)
                   ("REPEAT_DEADLINE" . repeat_deadline)
                   ("REPEAT_DEADLINE_ANCHOR" . repeat_deadline_anchor)
-                  ("REPEAT_DAY_AND" . repeat_day_and)
+                  ("REPEAT_DEADLINE_AND" . repeat_deadline_and)
                   ("REPEAT_FILTER" . repeat_filter)))
     (let* ((key (car pair))
            (value (alist-get (cdr pair) alist)))
@@ -648,11 +658,209 @@ Plain notes lists and edit buffers do not refresh themselves."
              (egk-mobile-sync--token))
     (egk-mobile-sync-sync)))
 
+;;; Content-addressed attachments (`ekg-file:<sha256>')
+
+(defconst egk-mobile-sync--sha256-re "\\`[0-9a-f]\\{64\\}\\'"
+  "Regexp matching a valid 64-character lowercase SHA-256 hex digest.")
+
+(defun egk-mobile-sync--mime-to-ext (mime)
+  "Map HTTP Content-Type MIME string to a canonical file extension."
+  (let ((clean (downcase (string-trim (car (split-string (or mime "") ";"))))))
+    (pcase clean
+      ("image/jpeg" ".jpg")
+      ("image/png" ".png")
+      ("image/webp" ".webp")
+      ("image/gif" ".gif")
+      ("image/heic" ".heic")
+      ("image/heif" ".heif")
+      ("image/svg+xml" ".svg")
+      ("application/pdf" ".pdf")
+      ("text/plain" ".txt")
+      ("text/markdown" ".md")
+      ("audio/mp4" ".m4a")
+      ("audio/mpeg" ".mp3")
+      ("video/mp4" ".mp4")
+      (_ ""))))
+
+(defun egk-mobile-sync--file-mime (file)
+  "Guess a MIME type for local FILE based on its extension."
+  (pcase (downcase (or (file-name-extension file) ""))
+    ((or "jpg" "jpeg") "image/jpeg")
+    ("png" "image/png")
+    ("webp" "image/webp")
+    ("gif" "image/gif")
+    ("heic" "image/heic")
+    ("heif" "image/heif")
+    ("svg" "image/svg+xml")
+    ("pdf" "application/pdf")
+    ("txt" "text/plain")
+    ("md" "text/markdown")
+    ("m4a" "audio/mp4")
+    ("mp3" "audio/mpeg")
+    ("mp4" "video/mp4")
+    (_ "application/octet-stream")))
+
+(defun egk-mobile-sync--normalize-sha (path)
+  "Normalize an `ekg-file:' link PATH to a lowercase 64-hex SHA-256 or nil."
+  (let ((sha (downcase (string-trim (replace-regexp-in-string "\\`/+\\|\\?.*\\'" "" (or path ""))))))
+    (when (string-match-p egk-mobile-sync--sha256-re sha)
+      sha)))
+
+(defun egk-mobile-sync--cached-file (sha)
+  "Return local cached path for attachment SHA, or nil if not cached."
+  (when (file-directory-p egk-mobile-sync-files-cache-dir)
+    (seq-find
+     (lambda (f)
+       (and (file-regular-p f)
+            (not (string-suffix-p ".tmp" f))))
+     (directory-files egk-mobile-sync-files-cache-dir t
+                      (concat "\\`" (regexp-quote sha) "\\(\\.[^.]+\\)?\\'")))))
+
+(defun egk-mobile-sync--parse-content-type (header-file)
+  "Extract the last Content-Type header value from HEADER-FILE, or nil."
+  (when (file-exists-p header-file)
+    (with-temp-buffer
+      (insert-file-contents header-file)
+      (let ((mime nil))
+        (goto-char (point-min))
+        (while (re-search-forward "^[Cc]ontent-[Tt]ype:[[:space:]]*\\([^\\r\\n;]+\\)" nil t)
+          (setq mime (string-trim (match-string 1))))
+        mime))))
+
+(defun egk-mobile-sync-fetch-file (sha)
+  "Ensure attachment SHA is downloaded to local cache and return its path."
+  (let ((norm (egk-mobile-sync--normalize-sha sha)))
+    (unless norm
+      (user-error "Invalid ekg-file SHA-256: %s" sha))
+    (or (egk-mobile-sync--cached-file norm)
+        (let* ((token (or (egk-mobile-sync--token)
+                          (user-error "egk-mobile-sync: missing auth token")))
+               (url (egk-mobile-sync--url (concat "/v1/files/" norm)))
+               (dir (file-name-as-directory egk-mobile-sync-files-cache-dir))
+               (tmp (expand-file-name (concat norm ".tmp") dir))
+               (hdr (make-temp-file "egk-file-hdr-")))
+          (make-directory dir t)
+          (unwind-protect
+              (let ((exit (call-process
+                           "curl" nil nil nil
+                           "-sS" "-f"
+                           "-D" hdr
+                           "-H" (concat "Authorization: Bearer " token)
+                           "-o" tmp
+                           url)))
+                (unless (eq exit 0)
+                  (ignore-errors (delete-file tmp))
+                  (user-error "Failed to download ekg-file:%s (curl exit %s)" norm exit))
+                (let* ((mime (egk-mobile-sync--parse-content-type hdr))
+                       (ext (egk-mobile-sync--mime-to-ext mime))
+                       (dest (expand-file-name (concat norm ext) dir)))
+                  (rename-file tmp dest t)
+                  dest))
+            (ignore-errors (delete-file hdr))
+            (when (file-exists-p tmp)
+              (ignore-errors (delete-file tmp))))))))
+
+(defun egk-mobile-sync-upload-file (file)
+  "Upload local FILE to `POST /v1/files', cache locally, and return its SHA-256."
+  (let* ((abs (expand-file-name file))
+         (token (or (egk-mobile-sync--token)
+                    (user-error "egk-mobile-sync: missing auth token"))))
+    (unless (file-regular-p abs)
+      (user-error "File does not exist: %s" abs))
+    (let* ((sha (with-temp-buffer
+                  (set-buffer-multibyte nil)
+                  (insert-file-contents-literally abs)
+                  (secure-hash 'sha256 (current-buffer))))
+           (mime (egk-mobile-sync--file-mime abs))
+           (url (egk-mobile-sync--url "/v1/files"))
+           (resp-buf (generate-new-buffer " *egk-file-upload*")))
+      (unwind-protect
+          (let ((exit (call-process
+                       "curl" nil resp-buf nil
+                       "-sS" "-f" "-X" "POST"
+                       "-H" (concat "Authorization: Bearer " token)
+                       "-H" (concat "Content-Type: " mime)
+                       "-H" (concat "X-SHA256: " sha)
+                       "--data-binary" (concat "@" abs)
+                       url)))
+            (unless (eq exit 0)
+              (user-error "Failed to upload %s (curl exit %s)" abs exit))
+            (let* ((server-sha
+                    (with-current-buffer resp-buf
+                      (goto-char (point-min))
+                      (condition-case nil
+                          (let* ((json-object-type 'alist)
+                                 (data (json-read))
+                                 (file-obj (alist-get 'file data)))
+                            (alist-get 'sha256 file-obj))
+                        (error nil))))
+                   (final-sha (or (egk-mobile-sync--normalize-sha server-sha) sha))
+                   (ext (let ((e (file-name-extension abs)))
+                          (if (and e (not (string-empty-p e)))
+                              (concat "." (downcase e))
+                            (egk-mobile-sync--mime-to-ext mime))))
+                   (dest (expand-file-name (concat final-sha ext)
+                                           egk-mobile-sync-files-cache-dir)))
+              (make-directory egk-mobile-sync-files-cache-dir t)
+              (unless (file-exists-p dest)
+                (copy-file abs dest t))
+              final-sha))
+        (kill-buffer resp-buf)))))
+
+;;;###autoload
+(defun egk-mobile-sync-insert-file (file)
+  "Upload FILE to the ekg-sync server and insert an `ekg-file:' Org link."
+  (interactive "fAttach file: ")
+  (let* ((sha (egk-mobile-sync-upload-file file))
+         (name (file-name-nondirectory file)))
+    (insert (format "[[ekg-file:%s][%s]]" sha name))
+    (message "Uploaded and inserted ekg-file:%s" sha)))
+
+(defun egk-mobile-sync--open-file-link (path &optional _arg)
+  "Follow an `ekg-file:' Org link by fetching and opening the cached file."
+  (let ((local (egk-mobile-sync-fetch-file path)))
+    (org-open-file local)))
+
+(defun egk-mobile-sync--file-image-data (_protocol link _description)
+  "Return raw image bytes for Org inline preview of `ekg-file:' LINK."
+  (condition-case err
+      (when-let* ((local (egk-mobile-sync-fetch-file link)))
+        (with-temp-buffer
+          (set-buffer-multibyte nil)
+          (insert-file-contents-literally local)
+          (buffer-string)))
+    (error
+     (egk-mobile-sync--log "inline image %s failed: %s" link (error-message-string err))
+     nil)))
+
+(defun egk-mobile-sync--export-file-link (path desc backend _info)
+  "Export an `ekg-file:' link using its cached local file when available."
+  (let* ((local (ignore-errors (egk-mobile-sync-fetch-file path)))
+         (target (or local (concat "ekg-file:" path)))
+         (label (or desc path)))
+    (pcase backend
+      ('html (format "<a href=\"%s\">%s</a>" target label))
+      ('md (format "[%s](%s)" label target))
+      (_ (format "%s (%s)" label target)))))
+
+(defun egk-mobile-sync-register-file-link ()
+  "Register the `ekg-file:' Org link type for inline preview and opening."
+  (when (fboundp 'org-link-set-parameters)
+    (org-link-set-parameters
+     "ekg-file"
+     :follow #'egk-mobile-sync--open-file-link
+     :image-data-fun #'egk-mobile-sync--file-image-data
+     :export #'egk-mobile-sync--export-file-link)))
+
+(with-eval-after-load 'ol
+  (egk-mobile-sync-register-file-link))
+
 ;;;###autoload
 (defun egk-mobile-sync-enable ()
   "Start mirroring ekg notes to the ekg-sync service."
   (interactive)
   (egk-mobile-sync--state-get)
+  (egk-mobile-sync-register-file-link)
   (add-hook 'ekg-note-save-hook #'egk-mobile-sync--on-save)
   (add-hook 'ekg-note-delete-hook #'egk-mobile-sync--on-delete)
   (unless (timerp egk-mobile-sync--timer)
