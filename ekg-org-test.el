@@ -1597,4 +1597,93 @@ An agent saving a new note should cause the view to update automatically."
             (should-not (ekg-org-properties-alist (ekg-get-note-with-id id)))))
       (delete-directory directory))))
 
+(ekg-deftest-with-db ekg-org-test-repeat-pure-deadline-no-scheduled ()
+  "Advancing a pure DEADLINE repeating task never fabricates `:org/scheduled'."
+  (let* ((ddl (time-convert (encode-time (list 0 0 0 1 5 2026 nil -1 nil)) 'integer))
+         (now (time-convert (encode-time (list 0 0 10 1 5 2026 nil -1 nil)) 'integer))
+         (note (make-ekg-note
+                :id "pure-ddl-repeat"
+                :text "Pay rent"
+                :mode 'org-mode
+                :tags (list ekg-org-task-tag "org/state/todo" "org/repeat/deadline/+1w")
+                :properties (list :org/deadline ddl))))
+    (should (ekg-org--advance-on-completion note now))
+    (should-not (plist-get (ekg-note-properties note) :org/scheduled))
+    (let* ((new-ddl (plist-get (ekg-note-properties note) :org/deadline))
+           (d (decode-time (seconds-to-time new-ddl))))
+      (should (= (ekg-org--calendar-day-delta ddl new-ddl) 7))
+      (should (= (decoded-time-hour d) 0))
+      (should (= (decoded-time-minute d) 0)))))
+
+(ekg-deftest-with-db ekg-org-test-repeat-paired-sched-shifts-deadline-by-calendar-days ()
+  "Paired SCH+DDL where only SCH repeats shifts DDL by exact calendar days."
+  (let* ((sched (time-convert (encode-time (list 0 30 9 7 3 2026 nil -1 nil)) 'integer))
+         (ddl (time-convert (encode-time (list 0 0 0 10 3 2026 nil -1 nil)) 'integer))
+         (now (time-convert (encode-time (list 0 0 10 7 3 2026 nil -1 nil)) 'integer))
+         (note (make-ekg-note
+                :id "paired-sched-repeat"
+                :text "Weekly review"
+                :mode 'org-mode
+                :tags (list ekg-org-task-tag "org/state/todo" "org/repeat/scheduled/+1w")
+                :properties (list :org/scheduled sched :org/deadline ddl))))
+    (should (ekg-org--advance-on-completion note now))
+    (let* ((new-sched (plist-get (ekg-note-properties note) :org/scheduled))
+           (new-ddl (plist-get (ekg-note-properties note) :org/deadline))
+           (ds (decode-time (seconds-to-time new-sched)))
+           (dd (decode-time (seconds-to-time new-ddl))))
+      (should (= (ekg-org--calendar-day-delta sched new-sched) 7))
+      (should (= (ekg-org--calendar-day-delta ddl new-ddl) 7))
+      (should (= (decoded-time-hour ds) 9))
+      (should (= (decoded-time-minute ds) 30))
+      (should (= (decoded-time-hour dd) 0))
+      (should (= (decoded-time-minute dd) 0)))))
+
+(ekg-deftest-with-db ekg-org-test-repeat-paired-deadline-shifts-scheduled-by-calendar-days ()
+  "Paired SCH+DDL where only DDL repeats shifts SCH symmetrically by calendar days."
+  (let* ((sched (time-convert (encode-time (list 0 15 14 7 3 2026 nil -1 nil)) 'integer))
+         (ddl (time-convert (encode-time (list 0 0 0 10 3 2026 nil -1 nil)) 'integer))
+         (now (time-convert (encode-time (list 0 0 10 7 3 2026 nil -1 nil)) 'integer))
+         (note (make-ekg-note
+                :id "paired-ddl-repeat"
+                :text "Monthly bill"
+                :mode 'org-mode
+                :tags (list ekg-org-task-tag "org/state/todo" "org/repeat/deadline/+1w")
+                :properties (list :org/scheduled sched :org/deadline ddl))))
+    (should (ekg-org--advance-on-completion note now))
+    (let* ((new-sched (plist-get (ekg-note-properties note) :org/scheduled))
+           (new-ddl (plist-get (ekg-note-properties note) :org/deadline))
+           (ds (decode-time (seconds-to-time new-sched)))
+           (dd (decode-time (seconds-to-time new-ddl))))
+      (should (= (ekg-org--calendar-day-delta ddl new-ddl) 7))
+      (should (= (ekg-org--calendar-day-delta sched new-sched) 7))
+      (should (= (decoded-time-hour ds) 14))
+      (should (= (decoded-time-minute ds) 15))
+      (should (= (decoded-time-hour dd) 0))
+      (should (= (decoded-time-minute dd) 0)))))
+
+(ekg-deftest-with-db ekg-org-test-change-state-done-advances-repeating-task ()
+  "Manually marking a repeating task DONE advances its cycle and keeps it open."
+  (ekg-org-add-schema)
+  (let* ((id (ekg-org-test--add-task "Repeating deadline task"))
+         (note (ekg-get-note-with-id id))
+         (future-ddl (ekg-org--shift-epoch-by-days
+                      (ekg-org--start-of-day (time-convert (current-time) 'integer))
+                      10)))
+    (setf (ekg-note-tags note)
+          (append (ekg-note-tags note) (list "org/repeat/deadline/+1w")))
+    (setf (ekg-note-properties note)
+          (plist-put (ekg-note-properties note) :org/deadline future-ddl))
+    (ekg-save-note note)
+    (ekg-org-view)
+    (with-current-buffer "*ekg-org-tasks*"
+      (ekg-org-view--goto-note-id id)
+      (ekg-org-change-state "DONE"))
+    (let ((updated (ekg-get-note-with-id id)))
+      (should (equal (ekg-org-task-state updated) "TODO"))
+      (should-not (plist-get (ekg-note-properties updated) :org/scheduled))
+      (should (= (ekg-org--calendar-day-delta
+                  future-ddl
+                  (plist-get (ekg-note-properties updated) :org/deadline))
+                 7)))))
+
 (provide 'ekg-org-test)
