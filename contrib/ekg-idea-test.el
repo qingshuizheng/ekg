@@ -1,4 +1,4 @@
-;;; egk-idea-test.el --- tests for idea capture -*- lexical-binding: t; -*-
+;;; ekg-idea-test.el --- tests for idea capture -*- lexical-binding: t; -*-
 
 ;; Copyright (C) 2026  Qingshui Zheng
 
@@ -14,7 +14,7 @@
 
 (require 'ert)
 (require 'ekg-test-utils)
-(require 'egk-idea)
+(require 'ekg-idea)
 (require 'ekg-org)
 
 (ekg-deftest-with-db z/ekg-capture-idea--creates-a-task ()
@@ -50,5 +50,5 @@
   (should (eq (indirect-function 'z/ekg-idea-capture)
               (indirect-function 'z/ekg-capture-idea))))
 
-(provide 'egk-idea-test)
-;;; egk-idea-test.el ends here
+(provide 'ekg-idea-test)
+;;; ekg-idea-test.el ends here

@@ -1,4 +1,4 @@
-;;; egk-extras-test.el --- tests for the z/ layer -*- lexical-binding: t; -*-
+;;; ekg-extras-test.el --- tests for the z/ layer -*- lexical-binding: t; -*-
 
 ;; Copyright (C) 2026  Qingshui Zheng
 
@@ -207,5 +207,5 @@ Its own preview/confirm buffer must not run at all: the advice intercepts before
   (when-let* ((test (ert-get-test z/ekg-test-name)))
     (setf (ert-test-expected-result-type test) :failed)))
 
-(provide 'egk-extras-test)
-;;; egk-extras-test.el ends here
+(provide 'ekg-extras-test)
+;;; ekg-extras-test.el ends here
