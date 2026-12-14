@@ -1,4 +1,4 @@
-;;; egk-idea.el --- capture ideas and review them as tasks -*- lexical-binding: t; -*-
+;;; ekg-idea.el --- capture ideas and review them as tasks -*- lexical-binding: t; -*-
 
 ;; Copyright (C) 2026  Qingshui Zheng
 ;;
@@ -242,5 +242,5 @@ Runs asynchronously and shows the answer in a buffer; nothing is written back."
 (defalias 'z/ekg-idea-capture #'z/ekg-capture-idea
   "Old name of `z/ekg-capture-idea'.")
 
-(provide 'egk-idea)
-;;; egk-idea.el ends here
+(provide 'ekg-idea)
+;;; ekg-idea.el ends here

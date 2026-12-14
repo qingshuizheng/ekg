@@ -1,4 +1,4 @@
-;;; egk-life.el --- 人生规划 skill（ekg + LLM） -*- lexical-binding: t; -*-
+;;; ekg-life.el --- 人生规划 skill（ekg + LLM） -*- lexical-binding: t; -*-
 
 ;; Copyright (C) 2026  Qingshui Zheng
 ;;
@@ -215,5 +215,5 @@ integers, so they are read here and formatted for the prompt."
 (setq z/ekg-life--timer
       (run-at-time "08:00" (* 24 3600) #'z/ekg-life--remind))
 
-(provide 'egk-life)
-;;; egk-life.el ends here
+(provide 'ekg-life)
+;;; ekg-life.el ends here

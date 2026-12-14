@@ -1318,7 +1318,7 @@ among the new siblings."
                            (ekg-org-view--sorted-top-level)))
            (sort-order (ekg-org-view--assign-order-after
                         new-siblings parent-id)))
-      (let ((egk-mobile-sync--busy t))
+      (let ((ekg-mobile-sync--busy t))
         (ekg-org-view--save-move note grandparent-id sort-order)
         (message "promote: saved")))))
 
@@ -1458,7 +1458,7 @@ of the target.  Selecting \"Top level\" makes it a top-level task."
                      (cl-return prev))
                    (setq prev sib)))))
     (when prev
-      (let ((egk-mobile-sync--busy t))
+      (let ((ekg-mobile-sync--busy t))
         (ekg-org-view--save-move note (ekg-note-id prev)
                                  (- (time-convert (current-time) 'integer)))
         (message "demote: saved")))))

@@ -1,4 +1,4 @@
-;;; egk-apple-reminders.el --- Apple Reminders <-> ekg tasks -*- lexical-binding: t; -*-
+;;; ekg-apple-reminders.el --- Apple Reminders <-> ekg tasks -*- lexical-binding: t; -*-
 
 ;; Copyright (C) 2026  Qingshui Zheng
 ;;
@@ -203,5 +203,5 @@ With prefix argument PREVIEW, only report what would change."
     (message "Reminders %s：新建 ekg 任务 %d，更新 %d，写入 Reminders %d，勾完成 %d"
              (if preview "预览" "同步") created updated exported completed)))
 
-(provide 'egk-apple-reminders)
-;;; egk-apple-reminders.el ends here
+(provide 'ekg-apple-reminders)
+;;; ekg-apple-reminders.el ends here
