@@ -241,18 +241,39 @@ numbers, so everything is normalised before it is stored or sent."
 (defun ekg-mobile-sync--now ()
   (time-convert nil 'integer))
 
+(defun ekg-mobile-sync--int (value &optional fallback)
+  "Coerce VALUE to an integer timestamp for JSON, or FALLBACK (default 0)."
+  (let ((v (if (consp value) (car value) value)))
+    (cond ((integerp v) v)
+          ((numberp v) (truncate v))
+          ((and (stringp v) (string-match-p "\\`-?[0-9]+\\'" v))
+           (string-to-number v))
+          (t (or fallback 0)))))
+
+(defun ekg-mobile-sync--string (value)
+  "Coerce VALUE to a string for JSON, returning \"\" when nil."
+  (cond ((null value) "")
+        ((stringp value) value)
+        (t (format "%s" value))))
+
 (defun ekg-mobile-sync--note->mutation (id)
-  "Return the mutation alist for dirty note ID, or nil when it is gone."
+  "Return the mutation alist for dirty note ID, or nil when gone or invalid."
   (let* ((id (ekg-mobile-sync--key id))
          (dirty (gethash id (ekg-mobile-sync--dirty-table)))
          (base (or (gethash id (ekg-mobile-sync--revs)) ""))
          (mutation-id (ekg-mobile-sync--uuid)))
-    (if (eq dirty 'deleted)
-        `(("mutation_id" . ,mutation-id)
-          ("id" . ,id)
-          ("base_rev" . ,base)
-          ("deleted" . t)
-          ("modified" . ,(ekg-mobile-sync--now)))
+    (cond
+     ((or (string-empty-p id) (> (string-bytes id) 512))
+      (ekg-mobile-sync--log "skipping dirty note with invalid/oversized id (%d bytes): %.80s"
+                            (string-bytes id) id)
+      nil)
+     ((eq dirty 'deleted)
+      `(("mutation_id" . ,mutation-id)
+        ("id" . ,id)
+        ("base_rev" . ,base)
+        ("deleted" . t)
+        ("modified" . ,(ekg-mobile-sync--now))))
+     (t
       (let ((note (ekg-mobile-sync--find-note id)))
         (when note
           `(("mutation_id" . ,mutation-id)
@@ -266,23 +287,24 @@ numbers, so everything is normalised before it is stored or sent."
             ("tags" . ,(ekg-mobile-sync--strings (ekg-note-tags note)))
             ("refs" . ,(ekg-mobile-sync--strings
                         (plist-get (ekg-note-properties note) :reffed/ref)))
-            ("created" . ,(truncate (or (ekg-note-creation-time note) 0)))
-            ("modified" . ,(truncate (or (ekg-note-modified-time note)
-                                         (ekg-mobile-sync--now))))
-            ("scheduled" . ,(or (plist-get (ekg-note-properties note)
-                                            :org/scheduled)
-                                0))
-            ("deadline" . ,(or (plist-get (ekg-note-properties note)
-                                           :org/deadline)
-                               0))
-            ("repeat_cron" . ,(or (ekg-org-get-property note "REPEAT_CRON") ""))
-            ("repeat_anchor" . ,(or (ekg-org-get-property note "REPEAT_ANCHOR") ""))
-            ("repeat_day_and" . ,(equal (ekg-org-get-property note "REPEAT_DAY_AND") "t"))
-            ("repeat_deadline" . ,(or (ekg-org-get-property note "REPEAT_DEADLINE") ""))
-            ("repeat_deadline_anchor" . ,(or (ekg-org-get-property note "REPEAT_DEADLINE_ANCHOR") ""))
-            ("repeat_deadline_and" . ,(equal (ekg-org-get-property note "REPEAT_DEADLINE_AND") "t"))
-            ("repeat_filter" . ,(or (ekg-org-get-property note "REPEAT_FILTER") ""))
-            ("deleted" . :json-false)))))))
+            ("created" . ,(ekg-mobile-sync--int (ekg-note-creation-time note) 0))
+            ("modified" . ,(ekg-mobile-sync--int (ekg-note-modified-time note)
+                                                 (ekg-mobile-sync--now)))
+            ("scheduled" . ,(ekg-mobile-sync--int
+                            (plist-get (ekg-note-properties note) :org/scheduled) 0))
+            ("deadline" . ,(ekg-mobile-sync--int
+                           (plist-get (ekg-note-properties note) :org/deadline) 0))
+            ("repeat_cron" . ,(ekg-mobile-sync--string (ekg-org-get-property note "REPEAT_CRON")))
+            ("repeat_anchor" . ,(ekg-mobile-sync--string (ekg-org-get-property note "REPEAT_ANCHOR")))
+            ("repeat_day_and" . ,(if (equal (ekg-org-get-property note "REPEAT_DAY_AND") "t") t :json-false))
+            ("repeat_deadline" . ,(ekg-mobile-sync--string (ekg-org-get-property note "REPEAT_DEADLINE")))
+            ("repeat_deadline_anchor" . ,(ekg-mobile-sync--string (ekg-org-get-property note "REPEAT_DEADLINE_ANCHOR")))
+            ;; Omit `repeat_deadline_and' when false so older ekg-sync servers
+            ;; running strict JSON decoders accept routine pushes without HTTP 400.
+            ,@(when (equal (ekg-org-get-property note "REPEAT_DEADLINE_AND") "t")
+                '(("repeat_deadline_and" . t)))
+            ("repeat_filter" . ,(ekg-mobile-sync--string (ekg-org-get-property note "REPEAT_FILTER")))
+            ("deleted" . :json-false))))))))
 
 (defun ekg-mobile-sync--apply-cron-properties (note alist)
   "Copy REPEAT_* values from server ALIST onto NOTE."
@@ -446,7 +468,10 @@ synced note to the moment it happened to arrive on this machine."
            :then (lambda (body)
                    (ekg-mobile-sync--handle-push body done))
            :else (lambda (err)
-                   (ekg-mobile-sync--fail "push" err))))))))
+                   (ekg-mobile-sync--log-error "push" err)
+                   ;; Still run DONE (pull) so a bad local dirty note never
+                   ;; permanently blocks pulling remote notes from mobile.
+                   (funcall done))))))))
 
 (defun ekg-mobile-sync--handle-push (body done)
   (condition-case err
@@ -515,16 +540,22 @@ synced note to the moment it happened to arrive on this machine."
     (error
      (ekg-mobile-sync--fail "pull response" err))))
 
+(defun ekg-mobile-sync--log-error (what err)
+  (ekg-mobile-sync--log
+   "%s failed: %s" what
+   (if (and (fboundp 'plz-error-p) (plz-error-p err))
+       (let* ((resp (ignore-errors (plz-error-response err)))
+              (status (or (ignore-errors (plz-response-status resp)) "?"))
+              (body (ignore-errors (string-trim (or (plz-response-body resp) "")))))
+         (if (and body (not (string-empty-p body)))
+             (format "%s (status %s): %.300s"
+                     (or (plz-error-message err) "plz error") status body)
+           (format "%s (status %s)"
+                   (or (plz-error-message err) "plz error") status)))
+     (format "%S" err))))
+
 (defun ekg-mobile-sync--fail (what err)
-  (ekg-mobile-sync--log "%s failed: %s" what
-                        (if (and (fboundp 'plz-error-p) (plz-error-p err))
-                            (format "%s (status %s)"
-                                    (or (plz-error-message err) "plz error")
-                                    (or (ignore-errors
-                                          (plz-response-status
-                                           (plz-error-response err)))
-                                        "?"))
-                          (format "%S" err)))
+  (ekg-mobile-sync--log-error what err)
   (ekg-mobile-sync--finish))
 
 (defun ekg-mobile-sync--replace-edit-buffer (note)
