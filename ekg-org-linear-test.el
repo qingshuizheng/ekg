@@ -678,14 +678,17 @@
       (ekg-org-view--set-sort-order c-id 10)
       (setq remote (list c b a parent))
       (ekg-org-linear-sync)
-      (should (equal (list c-id a-id b-id)
-                     (mapcar #'ekg-note-id
-                             (ekg-org-view--sorted-children parent-id))))
-      (setq remote (list parent a c))
-      (ekg-org-linear-sync)
-      (should (equal (list c-id a-id)
-                     (mapcar #'ekg-note-id
-                             (ekg-org-view--sorted-children parent-id))))
+      ;; Local task views default to newest-first; this test checks the
+      ;; underlying ascending sibling order and preserved sort-order values.
+      (let ((ekg-org-view-sort-newest-first nil))
+        (should (equal (list c-id a-id b-id)
+                       (mapcar #'ekg-note-id
+                               (ekg-org-view--sorted-children parent-id))))
+        (setq remote (list parent a c))
+        (ekg-org-linear-sync)
+        (should (equal (list c-id a-id)
+                       (mapcar #'ekg-note-id
+                               (ekg-org-view--sorted-children parent-id)))))
       (dolist (pair `((,a-id . 20) (,c-id . 10)))
         (should (= (cdr pair)
                    (plist-get (ekg-note-properties

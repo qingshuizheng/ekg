@@ -1767,8 +1767,11 @@ result when the agent finishes."
       (should (equal (ekg-note-parent-id b) (ekg-note-id parent)))
       (should (= (plist-get (ekg-note-properties a) :org/sort-order) 6))
       (should (= (plist-get (ekg-note-properties b) :org/sort-order) 7))
-      (should (equal (ekg-org-view--sorted-children (ekg-note-id parent))
-                     (list child1 a b))))))
+      ;; Local task views default to newest-first; the importer still appends
+      ;; in ascending sort-order.
+      (let ((ekg-org-view-sort-newest-first nil))
+        (should (equal (ekg-org-view--sorted-children (ekg-note-id parent))
+                       (list child1 a b)))))))
 
 (ekg-deftest-with-db ekg-agent-test-plan-question-tag ()
   (let* ((ids (ekg-org-plan-import ekg-agent-test-plan-with-question--json
